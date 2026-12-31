@@ -10,6 +10,13 @@ CXXFLAGS := -std=c++17 -Wall -Wextra -MMD -MP
 CPPFLAGS :=
 LDFLAGS  :=
 
+# make TUNE=1: the search constants marked TUNABLE become UCI options for a
+# parameter tuner (src/tune.h). Objects sit beside the sources, so `make clean`
+# when switching between a tuning build and a normal one.
+ifeq ($(TUNE),1)
+    CPPFLAGS += -DTHRAWN_TUNE
+endif
+
 ###############################################################################
 # Host detection (the machine running make) -> RM / RMDIR / MKDIR / default TARGET
 ###############################################################################
@@ -62,6 +69,10 @@ else ifeq ($(TARGET),linux)
     # Partial-static: bundle libstdc++/libgcc so the binary runs on distros with
     # older GLIBCXX/libgcc than the build host (glibc itself stays dynamic).
     LDFLAGS += -static-libgcc -static-libstdc++
+    # Code at a fixed address reaches its tables directly. Most distributions
+    # default to position-independent executables, which are 2-3% slower here.
+    CXXFLAGS += -fno-pie
+    LDFLAGS  += -no-pie
 else
     OS_NAME    := macOS
     EXE_SUFFIX :=
@@ -83,13 +94,13 @@ DEPS    := $(OBJECTS:.o=.d)
 #   src/nnue_embedded_data.S) so the engine works standalone without a .nnue
 #   file sitting next to the executable. Override with:
 #     make NNUE_FILE=/path/to/other.nnue
+#   The network must be in the Chimaera format (thrawn-nnue/docs/
+#   chimaera_spec.md).
 ###############################################################################
-NNUE_FILE ?= $(abspath nn/thrawn-nn-2.nnue)
+NNUE_FILE ?= $(abspath nn/chimaera-v2-5b-s200.nnue)
+# Surfaced in UCI info strings (e.g. "Loaded embedded default NNUE (chimaera-v2-5b-s200)").
 NNUE_NAME := $(basename $(notdir $(NNUE_FILE)))
 EMBED_OBJ := src/nnue_embedded_data.o
-
-# Surfaced in UCI info strings (e.g. "Loaded embedded default NNUE (thrawn-nn-2)").
-CPPFLAGS += -DNNUE_EMBED_NAME='"$(NNUE_NAME)"'
 
 # Skip this check for clean/distclean, which don't need the net present.
 ifeq ($(filter clean distclean,$(MAKECMDGOALS)),)
@@ -136,14 +147,16 @@ endif
 # Architecture specific flags
 # -----------------------------------------------------------------------------
 ifeq ($(ARCH),native)
-    ifeq ($(ARCH_DETECTED),x86_64)
-        CPPFLAGS += -DUSE_AVX2
+    ifneq ($(filter x86_64 AMD64,$(ARCH_DETECTED)),)
+        # The AVX-512 kernels where this machine has the instructions they use.
+        ifneq ($(findstring __AVX512VNNI__,$(shell $(CXX) -march=native -dM -E -x c++ /dev/null)),)
+            CPPFLAGS += -DUSE_AVX512
+            DIST_TAG := x64-avx512
+        else
+            CPPFLAGS += -DUSE_AVX2
+            DIST_TAG := x64-avx2
+        endif
         ARCH_FLAGS += -march=native -mfma -mbmi -mbmi2 -mpopcnt
-        DIST_TAG := x64-avx2
-    else ifeq ($(ARCH_DETECTED),AMD64)
-        CPPFLAGS += -DUSE_AVX2
-        ARCH_FLAGS += -march=native -mfma -mbmi -mbmi2 -mpopcnt
-        DIST_TAG := x64-avx2
     else ifeq ($(ARCH_DETECTED),arm64)
         CPPFLAGS += -DUSE_NEON
         ARCH_FLAGS += -march=native
@@ -181,12 +194,16 @@ else
 endif
 
 # -----------------------------------------------------------------------------
-# PEXT bitboards (opt-in: `make PEXT=1`)
+# PEXT bitboards (`make PEXT=1` / `make PEXT=0`)
 # -----------------------------------------------------------------------------
 # Replaces magic-multiply slider indexing with the BMI2 PEXT instruction and
 # packed (fancy) attack tables. Recommended ONLY on Intel Haswell+ and AMD Zen3+
 # where PEXT is fast; it is microcoded/slow on pre-Zen3 AMD. On non-BMI2 targets
 # (e.g. arm64) a portable software-PEXT fallback is used (correct, but slow).
+# On by default for the AVX-512 kernels: every CPU that runs them has a fast one.
+ifneq ($(findstring USE_AVX512,$(CPPFLAGS)),)
+    PEXT ?= 1
+endif
 ifeq ($(PEXT),1)
     CPPFLAGS += -DUSE_PEXT
     ifneq ($(filter x86_64 AMD64,$(ARCH_DETECTED)),)
@@ -206,14 +223,16 @@ else ifeq ($(BUILD),release)
     # LTO requires the optimization flag at link time as well
     LDFLAGS  += $(OPT_FLAGS)
 endif
+# Set by the pgo target for each of its two builds.
+CXXFLAGS += $(PGO_FLAGS)
 
 ###############################################################################
 # Distribution output
 #   All binaries land in a build/ directory at the repo root, named:
 #     build/thrawn-v<VERSION>-<os>-<simd>[.exe]
-#   e.g. build/thrawn-v3.3-macos-arm-neon, build/thrawn-v3.3-windows-x64-avx2.exe
+#   e.g. build/thrawn-v4.0-macos-arm-neon, build/thrawn-v4.0-windows-x64-avx2.exe
 ###############################################################################
-VERSION     ?= 3.3
+VERSION     ?= 4.0
 BUILD_DIR   ?= $(abspath $(CURDIR)/build)
 OUTPUT_NAME ?= thrawn-v$(VERSION)-$(TARGET)-$(DIST_TAG)$(EXE_SUFFIX)
 OUTPUT      := $(BUILD_DIR)/$(OUTPUT_NAME)
@@ -221,7 +240,7 @@ OUTPUT      := $(BUILD_DIR)/$(OUTPUT_NAME)
 ###############################################################################
 # Targets
 ###############################################################################
-.PHONY: all clean distclean release
+.PHONY: all clean distclean release pgo
 
 all: $(OUTPUT)
 
@@ -238,8 +257,16 @@ $(BUILD_DIR):
 # to a pure data/.incbin translation unit; ARCH_FLAGS is included only so the
 # object's target-platform version metadata (e.g. -mmacosx-version-min) matches
 # the rest of the build and avoids a linker version-mismatch warning.
-$(EMBED_OBJ): src/nnue_embedded_data.S $(NNUE_FILE)
-	$(CXX) $(CPPFLAGS) -DNNUE_EMBED_PATH='"$(NNUE_FILE)"' $(ARCH_FLAGS) -c -o $@ $<
+#
+# Assembled on every build (FORCE). make compares timestamps, so it cannot see
+# that NNUE_FILE now names a different file when that file is older than the
+# object, and the binary would silently keep the previous network. The
+# network's name lives in the same object, so the name the engine reports is
+# always the name of the weights it carries.
+.PHONY: FORCE
+FORCE:
+$(EMBED_OBJ): src/nnue_embedded_data.S $(NNUE_FILE) FORCE
+	$(CXX) $(CPPFLAGS) -DNNUE_EMBED_PATH='"$(NNUE_FILE)"' -DNNUE_EMBED_NAME='"$(NNUE_NAME)"' $(ARCH_FLAGS) -c -o $@ $<
 
 # clean removes only intermediates (objects/deps), never the build/ artifacts, so
 # `release` can accumulate all five binaries across successive arch builds.
@@ -267,6 +294,32 @@ release:
 	$(MAKE) clean
 	@echo "==> Distributable binaries in $(BUILD_DIR):"
 	@ls -la "$(BUILD_DIR)"
+
+# Profile-guided build, about 5% faster than a plain `make`. An instrumented engine
+# searches the benchmark positions, then the compiler inlines and lays out the
+# code by what that run executed. Native builds with GCC or Clang only, since it
+# runs what it builds; takes the same ARCH and CXX as a plain build. Nothing
+# instrumented is left behind for a later build to link, whether it works or not.
+PGO_DIR   := $(BUILD_DIR)/profile
+LLVM_PROFDATA ?= $(if $(filter macos,$(TARGET)),xcrun llvm-profdata,llvm-profdata)
+pgo:
+	$(RMDIR) "$(PGO_DIR)"
+	$(MAKE) clean
+	set -e; trap '$(MAKE) clean; $(RMDIR) "$(PGO_DIR)"' EXIT; \
+	if $(CXX) --version | grep -qi clang; then \
+	    generate="-fprofile-instr-generate=$(PGO_DIR)/bench.profraw"; \
+	    use="-fprofile-instr-use=$(PGO_DIR)/bench.profdata"; \
+	else \
+	    generate="-fprofile-generate=$(PGO_DIR) -fprofile-update=single"; \
+	    use="-fprofile-use=$(PGO_DIR) -fprofile-correction -Wno-missing-profile"; \
+	fi; \
+	$(MAKE) PGO_FLAGS="$$generate" BUILD_DIR="$(PGO_DIR)" OUTPUT_NAME=instrumented; \
+	printf 'bench\nquit\n' | "$(PGO_DIR)/instrumented"; \
+	if [ -f "$(PGO_DIR)/bench.profraw" ]; then \
+	    $(LLVM_PROFDATA) merge -o "$(PGO_DIR)/bench.profdata" "$(PGO_DIR)/bench.profraw"; \
+	fi; \
+	$(MAKE) clean; \
+	$(MAKE) PGO_FLAGS="$$use"
 
 # Include automatically generated dependency files
 -include $(DEPS)

@@ -103,6 +103,12 @@ inline int piece_side(int piece)
     return piece <= K ? white : black;
 }
 
+inline void toggle_piece_key(thrawn::Position* pos, int piece, uint64_t key)
+{
+    pos->zobristKey ^= key;
+    pos->structure.toggle(piece, key);
+}
+
 inline thrawn::UndoData* save_undo(thrawn::Position* pos, int move, int ply)
 {
     if (ply < 0 || ply > MAX_DEPTH)
@@ -116,6 +122,7 @@ inline thrawn::UndoData* save_undo(thrawn::Position* pos, int move, int ply)
     undo.enpassant = pos->enpassant;
     undo.fifty_move = pos->fifty_move;
     undo.zobristKey = pos->zobristKey;
+    undo.structure = pos->structure;
     return &undo;
 }
 
@@ -421,18 +428,6 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
     const int enemy_side = moving_side ^ 1;
     const uint64_t source_bb = square_bb(source);
     const uint64_t target_bb = square_bb(target);
-    const int nnue_ply = stack_ply;  // guaranteed >= 0 by the check above
-    const bool use_nnue = update_nnue && nnue_loaded();
-    NnuePieceUpdate nnue_updates[8];
-    int nnue_update_count = 0;
-    auto queue_nnue_remove = [&](int update_piece, int update_square) {
-        if (use_nnue)
-            nnue_updates[nnue_update_count++] = {update_piece, update_square, false};
-    };
-    auto queue_nnue_add = [&](int update_piece, int update_square) {
-        if (use_nnue)
-            nnue_updates[nnue_update_count++] = {update_piece, update_square, true};
-    };
 
     const int opponent_king = (moving_side == white) ? k : K;
     if (is_capture_move && get_bit(pos->piece_bitboards[opponent_king], target))
@@ -445,10 +440,8 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
     pop_bit(pos->piece_bitboards[piece], source);
     set_bit(pos->piece_bitboards[piece], target);
     pos->occupancies[moving_side] ^= source_bb | target_bb;
-    pos->zobristKey ^= pos->piece_hashkey[piece][source];
-    pos->zobristKey ^= pos->piece_hashkey[piece][target];
+    toggle_piece_key(pos, piece, pos->piece_hashkey[piece][source] ^ pos->piece_hashkey[piece][target]);
     pos->mailbox[source] = -1;
-    queue_nnue_remove(piece, source);
 
     pos->fifty_move++;
     if (piece == P || piece == p)
@@ -469,8 +462,7 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
 
             pop_bit(pos->piece_bitboards[captured], target);
             pos->occupancies[enemy_side] &= ~target_bb;
-            pos->zobristKey ^= pos->piece_hashkey[captured][target];
-            queue_nnue_remove(captured, target);
+            toggle_piece_key(pos, captured, pos->piece_hashkey[captured][target]);
         }
     }
 
@@ -478,13 +470,8 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
     {
         pop_bit(pos->piece_bitboards[piece], target);
         set_bit(pos->piece_bitboards[promoted_piece], target);
-        pos->zobristKey ^= pos->piece_hashkey[piece][target];
-        pos->zobristKey ^= pos->piece_hashkey[promoted_piece][target];
-        queue_nnue_add(promoted_piece, target);
-    }
-    else
-    {
-        queue_nnue_add(piece, target);
+        toggle_piece_key(pos, piece, pos->piece_hashkey[piece][target]);
+        toggle_piece_key(pos, promoted_piece, pos->piece_hashkey[promoted_piece][target]);
     }
 
     // Final occupant of the target square (overwrites any captured piece there).
@@ -504,9 +491,8 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
 
         pop_bit(pos->piece_bitboards[captured_piece], captured_square);
         pos->occupancies[enemy_side] &= ~captured_bb;
-        pos->zobristKey ^= pos->piece_hashkey[captured_piece][captured_square];
+        toggle_piece_key(pos, captured_piece, pos->piece_hashkey[captured_piece][captured_square]);
         pos->mailbox[captured_square] = -1;
-        queue_nnue_remove(captured_piece, captured_square);
     }
 
     if (pos->enpassant != null_sq)
@@ -526,48 +512,36 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
             pop_bit(pos->piece_bitboards[R], h1);
             set_bit(pos->piece_bitboards[R], f1);
             pos->occupancies[white] ^= square_bb(h1) | square_bb(f1);
-            pos->zobristKey ^= pos->piece_hashkey[R][h1];
-            pos->zobristKey ^= pos->piece_hashkey[R][f1];
+            toggle_piece_key(pos, R, pos->piece_hashkey[R][h1] ^ pos->piece_hashkey[R][f1]);
             pos->mailbox[h1] = -1;
             pos->mailbox[f1] = R;
-            queue_nnue_remove(R, h1);
-            queue_nnue_add(R, f1);
         }
         else if (target == c1)
         {
             pop_bit(pos->piece_bitboards[R], a1);
             set_bit(pos->piece_bitboards[R], d1);
             pos->occupancies[white] ^= square_bb(a1) | square_bb(d1);
-            pos->zobristKey ^= pos->piece_hashkey[R][a1];
-            pos->zobristKey ^= pos->piece_hashkey[R][d1];
+            toggle_piece_key(pos, R, pos->piece_hashkey[R][a1] ^ pos->piece_hashkey[R][d1]);
             pos->mailbox[a1] = -1;
             pos->mailbox[d1] = R;
-            queue_nnue_remove(R, a1);
-            queue_nnue_add(R, d1);
         }
         else if (target == g8)
         {
             pop_bit(pos->piece_bitboards[r], h8);
             set_bit(pos->piece_bitboards[r], f8);
             pos->occupancies[black] ^= square_bb(h8) | square_bb(f8);
-            pos->zobristKey ^= pos->piece_hashkey[r][h8];
-            pos->zobristKey ^= pos->piece_hashkey[r][f8];
+            toggle_piece_key(pos, r, pos->piece_hashkey[r][h8] ^ pos->piece_hashkey[r][f8]);
             pos->mailbox[h8] = -1;
             pos->mailbox[f8] = r;
-            queue_nnue_remove(r, h8);
-            queue_nnue_add(r, f8);
         }
         else if (target == c8)
         {
             pop_bit(pos->piece_bitboards[r], a8);
             set_bit(pos->piece_bitboards[r], d8);
             pos->occupancies[black] ^= square_bb(a8) | square_bb(d8);
-            pos->zobristKey ^= pos->piece_hashkey[r][a8];
-            pos->zobristKey ^= pos->piece_hashkey[r][d8];
+            toggle_piece_key(pos, r, pos->piece_hashkey[r][a8] ^ pos->piece_hashkey[r][d8]);
             pos->mailbox[a8] = -1;
             pos->mailbox[d8] = r;
-            queue_nnue_remove(r, a8);
-            queue_nnue_add(r, d8);
         }
     }
 
@@ -610,12 +584,18 @@ int make_move_impl(thrawn::Position* pos, int move, int move_type, int ply, bool
         }
     }
 
-    if (use_nnue)
+#ifdef DEBUG_BUILD
+    if (!(pos->structure == gen_structure_keys(pos)))
     {
-        nnue_copy_parent_to_child(pos, nnue_ply);
-        nnue_apply_piece_updates(pos, nnue_ply, nnue_updates, nnue_update_count);
-        nnue_debug_check(pos);
+        std::cerr << "make_move: structure keys do not match the board after " << move << std::endl;
+        std::abort();
     }
+#endif
+
+    // The accumulator for this ply is rebuilt lazily, from the board, the
+    // first time the position is evaluated.
+    if (update_nnue)
+        nnue_on_move(pos, stack_ply);
     return 1;
 }
 
@@ -727,6 +707,7 @@ void unmake_move(thrawn::Position* pos, int ply)
     pos->enpassant = undo.enpassant;
     pos->fifty_move = undo.fifty_move;
     pos->zobristKey = undo.zobristKey;
+    pos->structure = undo.structure;
 }
 
 void make_null_move(thrawn::Position* pos, int ply)
@@ -736,7 +717,7 @@ void make_null_move(thrawn::Position* pos, int ply)
 
     save_undo(pos, 0, ply);
 
-    nnue_copy_parent_to_child(pos, ply);
+    nnue_on_null_move(pos, ply);
 
     if (pos->enpassant != null_sq)
         pos->zobristKey ^= pos->enpassant_hashkey[pos->enpassant];
@@ -744,7 +725,6 @@ void make_null_move(thrawn::Position* pos, int ply)
 
     pos->colour_to_move ^= 1;
     pos->zobristKey ^= pos->colour_to_move_hashkey;
-    nnue_debug_check(pos);
 }
 
 void unmake_null_move(thrawn::Position* pos, int ply)
@@ -767,12 +747,8 @@ int make_root_move(thrawn::Position* pos, int move, int move_type)
         return 0;
     }
 
-    if (nnue_loaded())
-        nnue_promote_to_root(pos, 1);
-    else
-        pos->nnue_stack[0].valid = false;
     pos->ply = 0;
-    nnue_debug_check(pos);
+    nnue_refresh_root(pos);
     return 1;
 }
 

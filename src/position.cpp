@@ -75,10 +75,20 @@ void NnueStack::copy_up_to(const NnueStack& other, int ply) {
         (*states)[i] = other[static_cast<std::size_t>(i)];
     }
     for (int i = limit + 1; i <= MAX_DEPTH; ++i) {
-        (*states)[i].valid = false;
-        (*states)[i].white_acc_ply = -1;
-        (*states)[i].black_acc_ply = -1;
+        (*states)[i].invalidate();
     }
+}
+
+NnuePkCache& NnueStack::pk_cache() {
+    if (!pawn_king)
+        pawn_king = std::make_unique<NnuePkCache>();
+    return *pawn_king;
+}
+
+NnueEvalCache& NnueStack::eval_cache() {
+    if (!evals)
+        evals = std::make_unique<NnueEvalCache>();
+    return *evals;
 }
 
 // Default constructor
@@ -89,6 +99,7 @@ Position::Position()
       enpassant(null_sq),
       castle_rights(0),
       zobristKey(0ULL),
+      structure{},
       fifty_move(0),
       repetition_table{},
       repetition_index(0),
@@ -106,6 +117,7 @@ Position::Position(const Position& other)
       enpassant(other.enpassant),
       castle_rights(other.castle_rights),
       zobristKey(other.zobristKey),
+      structure(other.structure),
       fifty_move(other.fifty_move),
       mailbox(other.mailbox),
       repetition_table(other.repetition_table),
@@ -131,6 +143,7 @@ Position& Position::operator=(const Position& other) {
     enpassant = other.enpassant;
     castle_rights = other.castle_rights;
     zobristKey = other.zobristKey;
+    structure = other.structure;
     fifty_move = other.fifty_move;
     mailbox = other.mailbox;
     repetition_table = other.repetition_table;
